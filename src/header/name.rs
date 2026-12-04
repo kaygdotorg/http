@@ -9,6 +9,9 @@ use std::hash::{Hash, Hasher};
 use std::mem::MaybeUninit;
 use std::str::FromStr;
 
+#[cfg(feature = "wipe-header-names")]
+use zeroize::Zeroize;
+
 /// Represents an HTTP header field name
 ///
 /// Header field names identify the header. Header sets may include multiple
@@ -49,6 +52,56 @@ enum Repr<T> {
 // Used to hijack the Hash impl
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct Custom(ByteStr);
+
+/// Hold short names during normalization, including failed parses.
+#[cfg(feature = "wipe-header-names")]
+struct WipingNameScratch([MaybeUninit<u8>; SCRATCH_BUF_SIZE]);
+
+#[cfg(feature = "wipe-header-names")]
+impl Drop for WipingNameScratch {
+    fn drop(&mut self) {
+        self.0[..].zeroize();
+        #[cfg(test)]
+        SCRATCH_ERASURE.with(|probe| {
+            if probe.get().is_some() {
+                // Safety: zeroize wrote to every element.
+                let initialized = unsafe { slice_assume_init(&self.0) };
+                probe.set(Some(initialized.iter().all(|&byte| byte == 0)));
+            }
+        });
+    }
+}
+
+/// Own the normalized bytes until the last header name clone drops.
+#[cfg(feature = "wipe-header-names")]
+struct WipingHeaderName(Vec<u8>);
+
+#[cfg(feature = "wipe-header-names")]
+impl AsRef<[u8]> for WipingHeaderName {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+#[cfg(feature = "wipe-header-names")]
+impl Drop for WipingHeaderName {
+    fn drop(&mut self) {
+        self.0.as_mut_slice().zeroize();
+        #[cfg(test)]
+        NAME_ERASURE.with(|probe| {
+            if probe.get().is_some() {
+                probe.set(Some(self.0.iter().all(|&byte| byte == 0)));
+            }
+        });
+    }
+}
+
+#[cfg(all(test, feature = "wipe-header-names"))]
+thread_local! {
+    /// Inspect live storage after erasure, before deallocation.
+    static NAME_ERASURE: std::cell::Cell<Option<bool>> = std::cell::Cell::new(None);
+    static SCRATCH_ERASURE: std::cell::Cell<Option<bool>> = std::cell::Cell::new(None);
+}
 
 #[derive(Debug, Clone)]
 // Invariant: If lower then buf is valid UTF-8.
@@ -1154,6 +1207,34 @@ impl HeaderName {
         }
     }
 
+    /// Parse and normalize an HTTP header name, erasing temporary storage and
+    /// clearing custom name bytes when their last clone is dropped.
+    ///
+    /// Standard names use the same allocation-free representation as
+    /// [`Self::from_bytes`]. Callers retain responsibility for the input slice.
+    #[cfg(feature = "wipe-header-names")]
+    pub fn from_bytes_wiping(src: &[u8]) -> Result<HeaderName, InvalidHeaderName> {
+        let mut scratch = WipingNameScratch(uninit_u8_array());
+        let name = parse_hdr(src, &mut scratch.0, &HEADER_CHARS)?;
+        let name = match name.inner {
+            Repr::Standard(name) => return Ok(name.into()),
+            Repr::Custom(name) => name,
+        };
+
+        // Reserve up front so growing the vector never releases normalized bytes.
+        let mut owned = WipingHeaderName(Vec::with_capacity(name.buf.len()));
+        if name.lower {
+            owned.0.extend_from_slice(name.buf);
+        } else {
+            for &byte in name.buf {
+                owned.0.push(HEADER_CHARS[byte as usize]);
+            }
+        }
+        // Safety: parse_hdr and HEADER_CHARS admit only single-byte ASCII.
+        let text = unsafe { ByteStr::from_utf8_unchecked(Bytes::from_owner(owned)) };
+        Ok(Custom(text).into())
+    }
+
     /// Converts a slice of bytes to an HTTP header name.
     ///
     /// This function expects the input to only contain lowercase characters.
@@ -1652,6 +1733,44 @@ unsafe fn slice_assume_init<T>(slice: &[MaybeUninit<T>]) -> &[T] {
 
 #[cfg(test)]
 mod tests {
+
+    /// Test the short scratch path and long direct path with a live owner.
+    #[cfg(feature = "wipe-header-names")]
+    #[test]
+    fn wiping_custom_names_clear_on_last_release() {
+        for wire in ["X-Synthetic-Probe".into(), "X-Synthetic-Probe".repeat(8)] {
+            NAME_ERASURE.with(|probe| {
+                probe.set(Some(false));
+                let name = HeaderName::from_bytes_wiping(wire.as_bytes()).unwrap();
+                let alias = name.clone();
+                assert_eq!(name, HeaderName::from_bytes(wire.as_bytes()).unwrap());
+                drop(name);
+                assert_eq!(probe.get(), Some(false));
+                assert_eq!(alias.as_str(), wire.to_ascii_lowercase());
+                drop(alias);
+                assert_eq!(probe.replace(None), Some(true));
+            });
+        }
+    }
+
+    /// Invalid short names erase scratch, and invalid long names make no copy.
+    #[cfg(feature = "wipe-header-names")]
+    #[test]
+    fn wiping_invalid_names_clear_scratch_without_allocating_a_name() {
+        let long = "X-Synthetic-Probe".repeat(8) + " ";
+        NAME_ERASURE.with(|name| {
+            SCRATCH_ERASURE.with(|scratch| {
+                name.set(Some(false));
+                for wire in [b"X-Synthetic-Probe ".as_slice(), long.as_bytes()] {
+                    scratch.set(Some(false));
+                    assert!(HeaderName::from_bytes_wiping(wire).is_err());
+                    assert_eq!(scratch.replace(None), Some(true));
+                }
+                assert_eq!(name.replace(None), Some(false));
+            });
+        });
+    }
+
     use self::StandardHeader::Vary;
     use super::*;
 

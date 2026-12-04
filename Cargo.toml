@@ -34,9 +34,11 @@ exclude = [
 [features]
 default = ["std"]
 std = []
+wipe-header-names = ["dep:zeroize"]
 
 [dependencies]
-bytes = "1"
+bytes = "1.9"
+zeroize = { version = "1.8", optional = true, default-features = false }
 itoa = "1"
 
 [dev-dependencies]
